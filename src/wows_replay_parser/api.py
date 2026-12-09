@@ -619,7 +619,7 @@ def parse_replay(
 
     # Build player roster and inject team_id into tracker
     # teamId is decoded from ENTITY_CREATE inline state data
-    players, arena_blobs = build_roster(
+    players, arena_blobs, arena_key_map = build_roster(
         replay.meta, tracker, packets=packets, registry=registry,
         gamedata_path=gamedata_path,
     )
@@ -632,6 +632,7 @@ def parse_replay(
     # Extract additional arena state blobs (reuse blobs from build_roster)
     arena_extras = extract_arena_extras(
         packets, gamedata_path=gamedata_path, arena_blobs=arena_blobs,
+        player_key_map=arena_key_map,
     )
 
     # Surface arenaUniqueId in meta for match-identity consumers (e.g. merge_replays).

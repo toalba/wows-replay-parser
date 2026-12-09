@@ -57,78 +57,284 @@ def _is_valid_wire_map(keys: list[str]) -> bool:
     return _REQUIRED_ARENA_FIELDS.issubset(keys)
 
 
-def _load_key_maps(
+def _load_key_maps_from_json(
     gamedata_path: Path | None,
-) -> tuple[dict[int, str], dict[int, str]]:
-    """Load arena key maps from gamedata JSON, falling back to hardcoded maps.
+) -> tuple[str, dict[int, str], dict[int, str]] | None:
+    """Load arena key maps from gamedata JSON, or None if unusable.
 
     The JSON contains unordered field lists (extracted from Python sets).
     The game serializes in alphabetical order, so we sort before indexing.
 
     The JSON is only trusted when it validates as a client wire map (see
-    ``_is_valid_wire_map``); newer gamedata ships a server-side group schema
-    under the same filename that would silently misalign the roster.
+    ``_is_valid_wire_map``); some gamedata builds ship a server-side group
+    schema under the same filename that would silently misalign the roster.
     """
-    if gamedata_path is not None:
-        # gamedata_path is entity_defs/, JSON is at ../../arena_key_maps.json
-        json_path = (gamedata_path / ".." / ".." / "arena_key_maps.json").resolve()
-        if json_path.exists():
-            try:
-                with open(json_path) as f:
-                    data = json.load(f)
-                player_keys = sorted(data["player_keys"])
-                bot_keys = sorted(data["bot_keys"])
-                if _is_valid_wire_map(player_keys) and _is_valid_wire_map(bot_keys):
-                    player_map = {i: k for i, k in enumerate(player_keys)}
-                    bot_map = {i: k for i, k in enumerate(bot_keys)}
-                    log.info(
-                        "Loaded arena key maps from %s (%d player, %d bot keys)",
-                        json_path, len(player_map), len(bot_map),
-                    )
-                    return player_map, bot_map
-                log.warning(
-                    "arena_key_maps.json at %s is not a usable client wire map "
-                    "(player=%d/bot=%d keys; duplicates or missing sentinels) — "
-                    "the gamedata pipeline changed the schema (group-based format "
-                    "in build 12668706+). Using hardcoded maps.",
-                    json_path, len(player_keys), len(bot_keys),
-                )
-            except Exception:
-                log.warning(
-                    "Failed to load arena_key_maps.json, using hardcoded maps",
-                    exc_info=True,
-                )
+    if gamedata_path is None:
+        return None
 
+    # gamedata_path is entity_defs/, JSON is at ../../arena_key_maps.json
+    json_path = (gamedata_path / ".." / ".." / "arena_key_maps.json").resolve()
+    if not json_path.exists():
+        return None
+
+    try:
+        with open(json_path) as f:
+            data = json.load(f)
+        player_keys = sorted(data["player_keys"])
+        bot_keys = sorted(data["bot_keys"])
+    except Exception:
+        log.warning(
+            "Failed to load arena_key_maps.json, using hardcoded maps",
+            exc_info=True,
+        )
+        return None
+
+    if not (_is_valid_wire_map(player_keys) and _is_valid_wire_map(bot_keys)):
+        log.warning(
+            "arena_key_maps.json at %s is not a usable client wire map "
+            "(player=%d/bot=%d keys; duplicates or missing sentinels) — the "
+            "gamedata pipeline shipped a broken or group-based schema. "
+            "Using hardcoded maps.",
+            json_path, len(player_keys), len(bot_keys),
+        )
+        return None
+
+    log.info(
+        "Loaded arena key maps from %s (%d player, %d bot keys)",
+        json_path, len(player_keys), len(bot_keys),
+    )
+    return (
+        f"gamedata {json_path}",
+        dict(enumerate(player_keys)),
+        dict(enumerate(bot_keys)),
+    )
+
+
+def _load_key_maps(
+    gamedata_path: Path | None,
+) -> tuple[dict[int, str], dict[int, str]]:
+    """Best-guess key maps without a replay to validate against.
+
+    Prefer ``_select_key_maps`` wherever the JSON header is available — it
+    verifies the choice instead of guessing.
+    """
+    json_maps = _load_key_maps_from_json(gamedata_path)
+    if json_maps is not None:
+        return json_maps[1], json_maps[2]
     return _FALLBACK_PLAYER_KEY_MAP, _FALLBACK_BOT_KEY_MAP
 
 
-# Fallback maps — used when arena_key_maps.json is not available.
-# Alphabetically sorted, matching the game's serialization order.
-_FALLBACK_PLAYER_KEY_MAP: dict[int, str] = {
-    0: "accountDBID", 1: "antiAbuseEnabled", 2: "avatarId",
-    3: "camouflageInfo", 4: "clanColor", 5: "clanID", 6: "clanTag",
-    7: "crewParams", 8: "dogTag", 9: "fragsCount",
-    10: "friendlyFireEnabled", 11: "id", 12: "invitationsEnabled",
-    13: "isAbuser", 14: "isAlive", 15: "isBot", 16: "isClientLoaded",
-    17: "isConnected", 18: "isHidden", 19: "isLeaver",
-    20: "isPreBattleOwner", 21: "isTShooter", 22: "keyTargetMarkers",
-    23: "killedBuildingsCount", 24: "maxHealth", 25: "name",
-    26: "playerMode", 27: "preBattleIdOnStart", 28: "preBattleSign",
-    29: "prebattleId", 30: "realm", 31: "shipComponents",
-    32: "shipConfigDump", 33: "shipId", 34: "shipParamsId", 35: "skinId",
-    36: "teamId", 37: "ttkStatus",
-}
+# Known client wire key layouts, newest first.
+#
+# Each entry is the flat, alphabetically sorted field list the client
+# serializes in ``onArenaStateReceived``. Transcribed from the
+# ``arena_key_maps.json`` of gamedata builds that shipped a *valid* client
+# wire map (see ``_is_valid_wire_map``); the broken builds in between are
+# exactly why these are needed.
+#
+# WG appends fields over time and the list is sorted, so a single new field
+# shifts every index above it:
+#   <=15.8 (build 13187581): 38 player / 28 bot keys
+#     15.9 (build 13357625): + shipFrags        -> 39 / 29
+#   >=15.10 (build 13533378): + crewConfigDump  -> 40 / 30
+#
+# ``_select_key_maps`` picks between them by checking the decode against the
+# replay's own JSON header, so a stale table degrades to a warning rather
+# than a silently shifted roster. Append a new layout here when a patch adds
+# a field — do not edit the historical ones.
 
-_FALLBACK_BOT_KEY_MAP: dict[int, str] = {
-    0: "accountDBID", 1: "antiAbuseEnabled", 2: "camouflageInfo",
-    3: "clanColor", 4: "clanID", 5: "clanTag", 6: "crewParams",
-    7: "dogTag", 8: "fragsCount", 9: "friendlyFireEnabled", 10: "id",
-    11: "isAbuser", 12: "isAlive", 13: "isBot", 14: "isHidden",
-    15: "isTShooter", 16: "keyTargetMarkers", 17: "killedBuildingsCount",
-    18: "maxHealth", 19: "name", 20: "realm", 21: "shipComponents",
-    22: "shipConfigDump", 23: "shipId", 24: "shipParamsId", 25: "skinId",
-    26: "teamId", 27: "ttkStatus",
-}
+_WIRE_KEY_LAYOUTS: list[tuple[str, list[str], list[str]]] = [
+    (
+        ">=15.10 (build 13533378)",
+        [
+            "accountDBID", "antiAbuseEnabled", "avatarId", "camouflageInfo",
+            "clanColor", "clanID", "clanTag", "crewConfigDump", "crewParams",
+            "dogTag", "fragsCount", "friendlyFireEnabled", "id",
+            "invitationsEnabled", "isAbuser", "isAlive", "isBot",
+            "isClientLoaded", "isConnected", "isHidden", "isLeaver",
+            "isPreBattleOwner", "isTShooter", "keyTargetMarkers",
+            "killedBuildingsCount", "maxHealth", "name", "playerMode",
+            "preBattleIdOnStart", "preBattleSign", "prebattleId", "realm",
+            "shipComponents", "shipConfigDump", "shipFrags", "shipId",
+            "shipParamsId", "skinId", "teamId", "ttkStatus",
+        ],
+        [
+            "accountDBID", "antiAbuseEnabled", "camouflageInfo", "clanColor",
+            "clanID", "clanTag", "crewConfigDump", "crewParams", "dogTag",
+            "fragsCount", "friendlyFireEnabled", "id", "isAbuser", "isAlive",
+            "isBot", "isHidden", "isTShooter", "keyTargetMarkers",
+            "killedBuildingsCount", "maxHealth", "name", "realm",
+            "shipComponents", "shipConfigDump", "shipFrags", "shipId",
+            "shipParamsId", "skinId", "teamId", "ttkStatus",
+        ],
+    ),
+    (
+        "15.9 (build 13357625)",
+        [
+            "accountDBID", "antiAbuseEnabled", "avatarId", "camouflageInfo",
+            "clanColor", "clanID", "clanTag", "crewParams", "dogTag",
+            "fragsCount", "friendlyFireEnabled", "id", "invitationsEnabled",
+            "isAbuser", "isAlive", "isBot", "isClientLoaded", "isConnected",
+            "isHidden", "isLeaver", "isPreBattleOwner", "isTShooter",
+            "keyTargetMarkers", "killedBuildingsCount", "maxHealth", "name",
+            "playerMode", "preBattleIdOnStart", "preBattleSign", "prebattleId",
+            "realm", "shipComponents", "shipConfigDump", "shipFrags", "shipId",
+            "shipParamsId", "skinId", "teamId", "ttkStatus",
+        ],
+        [
+            "accountDBID", "antiAbuseEnabled", "camouflageInfo", "clanColor",
+            "clanID", "clanTag", "crewParams", "dogTag", "fragsCount",
+            "friendlyFireEnabled", "id", "isAbuser", "isAlive", "isBot",
+            "isHidden", "isTShooter", "keyTargetMarkers",
+            "killedBuildingsCount", "maxHealth", "name", "realm",
+            "shipComponents", "shipConfigDump", "shipFrags", "shipId",
+            "shipParamsId", "skinId", "teamId", "ttkStatus",
+        ],
+    ),
+    (
+        "<=15.8 (build 13187581)",
+        [
+            "accountDBID", "antiAbuseEnabled", "avatarId", "camouflageInfo",
+            "clanColor", "clanID", "clanTag", "crewParams", "dogTag",
+            "fragsCount", "friendlyFireEnabled", "id", "invitationsEnabled",
+            "isAbuser", "isAlive", "isBot", "isClientLoaded", "isConnected",
+            "isHidden", "isLeaver", "isPreBattleOwner", "isTShooter",
+            "keyTargetMarkers", "killedBuildingsCount", "maxHealth", "name",
+            "playerMode", "preBattleIdOnStart", "preBattleSign", "prebattleId",
+            "realm", "shipComponents", "shipConfigDump", "shipId",
+            "shipParamsId", "skinId", "teamId", "ttkStatus",
+        ],
+        [
+            "accountDBID", "antiAbuseEnabled", "camouflageInfo", "clanColor",
+            "clanID", "clanTag", "crewParams", "dogTag", "fragsCount",
+            "friendlyFireEnabled", "id", "isAbuser", "isAlive", "isBot",
+            "isHidden", "isTShooter", "keyTargetMarkers",
+            "killedBuildingsCount", "maxHealth", "name", "realm",
+            "shipComponents", "shipConfigDump", "shipId", "shipParamsId",
+            "skinId", "teamId", "ttkStatus",
+        ],
+    ),
+]
+
+# Newest known layout — the default when nothing better can be determined.
+_FALLBACK_PLAYER_KEY_MAP: dict[int, str] = dict(enumerate(_WIRE_KEY_LAYOUTS[0][1]))
+_FALLBACK_BOT_KEY_MAP: dict[int, str] = dict(enumerate(_WIRE_KEY_LAYOUTS[0][2]))
+
+
+def _candidate_key_maps(
+    gamedata_path: Path | None,
+) -> list[tuple[str, dict[int, str], dict[int, str]]]:
+    """All plausible (player, bot) key maps, best guess first.
+
+    The gamedata-derived map leads when it validates; the hardcoded layouts
+    follow as alternates so a corrupt or stale ``arena_key_maps.json`` can be
+    outvoted by ``_select_key_maps``.
+    """
+    candidates: list[tuple[str, dict[int, str], dict[int, str]]] = []
+    seen: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
+
+    json_maps = _load_key_maps_from_json(gamedata_path)
+    if json_maps is not None:
+        label, pmap, bmap = json_maps
+        seen.add((tuple(pmap.values()), tuple(bmap.values())))
+        candidates.append((label, pmap, bmap))
+
+    for label, players, bots in _WIRE_KEY_LAYOUTS:
+        key = (tuple(players), tuple(bots))
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append((label, dict(enumerate(players)), dict(enumerate(bots))))
+
+    return candidates
+
+
+def _score_key_map(
+    records: list[dict[str, Any]],
+    header_by_id: dict[int, dict[str, Any]],
+) -> int:
+    """How many decoded records agree with the replay's JSON header.
+
+    Checks three fields that sit at low, middle and high indices
+    (``id`` ~12, ``name`` ~26, ``shipParamsId`` ~36), so any index shift
+    anywhere in the record drives the score to zero. The JSON header's
+    ``shipId`` is the ship's GameParams id, which the arena record calls
+    ``shipParamsId`` — the arena record's own ``shipId`` is the entity id.
+    """
+    score = 0
+    for rec in records:
+        account_id = rec.get("id")
+        if not isinstance(account_id, int):
+            continue
+        header = header_by_id.get(account_id)
+        if header is None:
+            continue
+        if rec.get("name") != header.get("name"):
+            continue
+        if rec.get("shipParamsId") != header.get("shipId"):
+            continue
+        score += 1
+    return score
+
+
+def _select_key_maps(
+    players_blob: bytes,
+    bots_blob: bytes,
+    vehicles: list[dict[str, Any]],
+    candidates: list[tuple[str, dict[int, str], dict[int, str]]],
+) -> tuple[dict[int, str], dict[int, str]]:
+    """Pick the key map whose decode actually matches the JSON header.
+
+    WG adds fields to the arena-state record between patches and the gamedata
+    pipeline has shipped unusable maps more than once (builds 12668706,
+    12830008, 13015811, 13699633). Both failure modes shift every index above
+    the change, which silently corrupts the whole roster — ``shipConfigDump``
+    lands on the dict-valued ``shipComponents``, ``teamId`` on ``skinId``, and
+    so on. The JSON header is independent of all of it, so use it as the
+    tie-breaker instead of trusting any single source.
+    """
+    header_by_id = {
+        v["id"]: v
+        for v in vehicles
+        if isinstance(v, dict) and v.get("id")
+    }
+
+    best_score = -1
+    best: tuple[str, dict[int, str], dict[int, str]] | None = None
+    for label, pmap, bmap in candidates:
+        records = _decode_arena_players(players_blob, pmap)
+        if bots_blob:
+            records += _decode_arena_players(bots_blob, bmap)
+        score = _score_key_map(records, header_by_id)
+        log.debug("Arena key map %s scored %d/%d", label, score, len(header_by_id))
+        if score > best_score:
+            best_score, best = score, (label, pmap, bmap)
+        if score == len(header_by_id) and score > 0:
+            break  # perfect match, no need to try older layouts
+
+    if best is None:  # pragma: no cover - candidates is never empty
+        return _FALLBACK_PLAYER_KEY_MAP, _FALLBACK_BOT_KEY_MAP
+
+    label, pmap, bmap = best
+    if best_score <= 0:
+        log.warning(
+            "No arena key map matched the JSON header (%d candidates, %d header "
+            "vehicles) — the wire record likely gained a field in this build. "
+            "Falling back to %s; roster fields may be shifted.",
+            len(candidates), len(header_by_id), label,
+        )
+    elif candidates and label != candidates[0][0]:
+        log.warning(
+            "Arena key map %s did not match the JSON header; using %s instead "
+            "(%d/%d vehicles matched).",
+            candidates[0][0], label, best_score, len(header_by_id),
+        )
+    else:
+        log.info(
+            "Arena key map %s matched %d/%d header vehicles",
+            label, best_score, len(header_by_id),
+        )
+    return pmap, bmap
 
 
 @dataclass
@@ -168,34 +374,38 @@ def build_roster(
     packets: list[Packet] | None = None,
     registry: EntityRegistry | None = None,
     gamedata_path: Path | None = None,
-) -> tuple[list[PlayerInfo], list[bytes] | None]:
+) -> tuple[list[PlayerInfo], list[bytes] | None, dict[int, str]]:
     """Build player roster from JSON header + onArenaStateReceived.
 
     Primary approach: decode onArenaStateReceived pickle blobs to get
     the authoritative entity_id <-> account_id mapping.
     Fallback: order-based matching within teams (broken for non-self players).
 
-    Returns (roster, arena_blobs) — arena_blobs can be passed to
-    extract_arena_extras() to avoid re-scanning packets.
+    Returns (roster, arena_blobs, player_key_map) — arena_blobs and the
+    chosen key map can be passed to extract_arena_extras() to avoid
+    re-scanning packets and re-deciding the layout.
     """
+    player_key_map, _ = _load_key_maps(gamedata_path)
+
     vehicles = meta.get("vehicles", [])
     if not vehicles:
-        return [], None
-
-    # Load key maps from gamedata (or fallback to hardcoded)
-    player_key_map, bot_key_map = _load_key_maps(gamedata_path)
+        return [], None, player_key_map
 
     # Try arena state matching first
     if packets:
-        arena_roster, blobs = _match_via_arena_state(
-            vehicles, packets, player_key_map, bot_key_map,
+        arena_roster, blobs, player_key_map = _match_via_arena_state(
+            vehicles, packets, _candidate_key_maps(gamedata_path),
         )
         if arena_roster:
-            return arena_roster, blobs
+            return arena_roster, blobs, player_key_map
 
     # Fallback to old order-based matching
     log.warning("onArenaStateReceived not found, falling back to order-based matching")
-    return _match_by_order_fallback(meta, tracker, packets, registry), None
+    return (
+        _match_by_order_fallback(meta, tracker, packets, registry),
+        None,
+        player_key_map,
+    )
 
 
 class _SafeUnpickler(pickle.Unpickler):
@@ -381,25 +591,30 @@ def extract_arena_unique_id(packets: list[Packet]) -> int | None:
 def _match_via_arena_state(
     vehicles: list[dict[str, Any]],
     packets: list[Packet],
-    player_key_map: dict[int, str],
-    bot_key_map: dict[int, str],
-) -> tuple[list[PlayerInfo] | None, list[bytes] | None]:
+    candidates: list[tuple[str, dict[int, str], dict[int, str]]],
+) -> tuple[list[PlayerInfo] | None, list[bytes] | None, dict[int, str]]:
     """Match players using onArenaStateReceived pickle data.
 
-    Returns (roster, blobs) — roster is None if the packet wasn't found
-    or decoding failed.  blobs is the raw extracted pickle list (reusable
-    by extract_arena_extras to avoid a second scan).
+    Returns (roster, blobs, player_key_map) — roster is None if the packet
+    wasn't found or decoding failed.  blobs is the raw extracted pickle list
+    (reusable by extract_arena_extras to avoid a second scan).
     """
+    default_player_map = candidates[0][1] if candidates else _FALLBACK_PLAYER_KEY_MAP
+
     arena_packet = _find_arena_state_packet(packets)
     if arena_packet is None:
-        return None, None
+        return None, None, default_player_map
 
     blobs = _extract_arena_blobs(arena_packet)
     if blobs is None:
-        return None, None
+        return None, None, default_player_map
 
     players_blob = blobs[1]
     bots_blob = blobs[2] if len(blobs) > 2 else b""
+
+    player_key_map, bot_key_map = _select_key_maps(
+        players_blob, bots_blob, vehicles, candidates,
+    )
 
     arena_players = _decode_arena_players(players_blob, player_key_map)
     arena_bots: list[dict[str, Any]] = []
@@ -408,7 +623,7 @@ def _match_via_arena_state(
 
     if not arena_players and not arena_bots:
         log.warning("onArenaStateReceived found but decoded 0 players")
-        return None, blobs
+        return None, blobs, player_key_map
 
     log.info(
         "Decoded onArenaStateReceived: %d players, %d bots",
@@ -488,18 +703,22 @@ def _match_via_arena_state(
             ship_components=ap.get("shipComponents") or {},
         ))
 
-    return roster, blobs
+    return roster, blobs, player_key_map
 
 
 def extract_arena_extras(
     packets: list[Packet],
     gamedata_path: Path | None = None,
     arena_blobs: list[bytes] | None = None,
+    player_key_map: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     """Extract prebattles_info, observers, and buildings_info from onArenaStateReceived.
 
     If arena_blobs is provided (from build_roster), reuses them to avoid
     re-scanning packets.  Otherwise finds and extracts blobs from scratch.
+    Pass ``player_key_map`` from build_roster too: observers share the player
+    record layout, and build_roster's choice is validated against the JSON
+    header where this function has nothing to validate against.
 
     Returns a dict with keys 'prebattles_info' (dict), 'observers' (list),
     'buildings_info' (list). All default to empty if the blob is missing or
@@ -520,8 +739,9 @@ def extract_arena_extras(
     if blobs is None:
         return result
 
-    # Use version-aware key map (falls back to hardcoded if gamedata unavailable)
-    player_key_map, _ = _load_key_maps(gamedata_path)
+    if player_key_map is None:
+        # No validated map from build_roster — best guess from gamedata.
+        player_key_map, _ = _load_key_maps(gamedata_path)
 
     if len(blobs) > 0:
         try:
