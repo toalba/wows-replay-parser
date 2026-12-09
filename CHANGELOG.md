@@ -4,6 +4,45 @@ All notable changes to `wows-replay-parser` are documented here.
 
 ## [Unreleased]
 
+## [0.1.7] — 2026-12-09
+
+### Fixed
+- **Patch 15.11 rosters no longer crash (or decode silently shifted).**
+  `parse_replay()` on a build-13699633 replay died with
+  `TypeError: a bytes-like object is required, not 'dict'` in
+  `parse_ship_config`.
+
+  Two things moved at once. The client wire record for
+  `onArenaStateReceived` gained `shipFrags` in 15.9 and `crewConfigDump` in
+  15.10; both sort below `shipId`/`crewParams` in the alphabetical key list,
+  so every index above them shifted (38 → 39 → 40 player keys, 28 → 29 → 30
+  bot keys). Separately, the 15.11 gamedata shipped an unusable
+  `arena_key_maps.json` — `name` is replaced by a duplicate `isHidden` and
+  the whole `AVATAR_DATA` group is missing — so the loader correctly
+  rejected it and fell back to the hardcoded table, which still described
+  the 15.8 layout. Index 32 then pointed at the dict-valued
+  `shipComponents` instead of `shipConfigDump`, and the crash followed.
+  Everything else was quietly wrong too: `teamId` read `skinId`, `name`
+  read `playerMode`, and header matching found nothing.
+
+  The hardcoded table is replaced by `_WIRE_KEY_LAYOUTS`, the three known
+  client layouts transcribed from gamedata builds that shipped a *valid*
+  map (13187581, 13357625, 13533378). The layout is now **chosen by
+  checking the decode against the replay's own JSON header** rather than
+  trusted: `_select_key_maps` scores each candidate on `id`, `name` and
+  `shipParamsId` — three fields at low, middle and high indices, so any
+  shift anywhere drives the score to zero — and the gamedata-derived map
+  competes on the same footing. A layout nobody recognises now logs a
+  warning naming the problem instead of producing a plausible-looking
+  roster.
+
+  Verified against 25 replays spanning builds 11791718–13699633: every
+  player name matches the JSON header and every `shipConfigDump` decodes.
+
+  `parse_ship_config` also returns `None` instead of raising when handed a
+  non-binary value, so a future layout change degrades to a missing loadout
+  rather than a failed render.
+
 ## [0.1.6] — 2026-11-18
 
 ### Fixed

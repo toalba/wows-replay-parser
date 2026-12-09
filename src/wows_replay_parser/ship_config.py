@@ -24,8 +24,11 @@ Unit type indices (from ShipConfigConstants.UNIT_TYPE_NAMES):
 
 from __future__ import annotations
 
+import logging
 import struct
 from dataclasses import dataclass, field
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -51,6 +54,17 @@ def parse_ship_config(raw: bytes | str) -> ShipConfig | None:
     """
     if isinstance(raw, str):
         raw = raw.encode("latin-1")
+
+    if not isinstance(raw, (bytes, bytearray)):
+        # A non-binary value here means the arena-state key map is misaligned
+        # and we are looking at some other field (shipComponents is a dict).
+        # Report it rather than crashing the whole parse — roster.py validates
+        # its key map against the JSON header and logs the real cause.
+        log.warning(
+            "shipConfigDump is %s, not bytes — arena key map is misaligned",
+            type(raw).__name__,
+        )
+        return None
 
     if len(raw) < 12:
         return None
