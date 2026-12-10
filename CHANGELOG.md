@@ -4,6 +4,34 @@ All notable changes to `wows-replay-parser` are documented here.
 
 ## [Unreleased]
 
+### Fixed
+- **`ShipConfig.consumables` was always empty, and 15.10+ also lost
+  modernizations and exteriors.** `shipConfigDump` is a flat run of u32s
+  read by a chain of section readers in a fixed order, with no framing, so
+  one miscounted section corrupts everything after it. Three things were
+  wrong:
+  - The value after the units array is `externalConfigId`, a single value,
+    not an empty "reserved" section. It happened to consume one slot either
+    way while it was zero, which is why this stayed hidden.
+  - Patch 15.10 changed a modernization slot from a single id to
+    `itemId + extraCount + allowedId * extraCount`. Reading it flat captured
+    `extraCount` as a modernization id and desynchronised the rest; by 15.11
+    the drift reached the exterior count, which read as 4 253 208 496.
+  - The exterior section's trailing data was incomplete: after the auto-buy
+    flag and colour-scheme pairs there is an `ExteriorStateKeeper` kill-tag
+    map (count + key/value pairs), and after the consumables come ensigns,
+    ecoboosts (with their own auto-buy flag), battle cards, visual
+    customisation and the naval flag id.
+
+  The layout was recovered from `ShipSlots` in the 15.11 client bytecode.
+  Both modernization shapes are now tried and the one that consumes the
+  entry array *exactly* is used — verified against 66 real blobs from
+  patches 15.9, 15.10 and 15.11, where the correct shape always landed
+  exactly on the end and the wrong one never did. A blob matching no known
+  layout now keeps `ship_params_id` and `units` (both read before any
+  section that can drift), empties the rest and logs a warning, instead of
+  silently returning values read at the wrong offsets.
+
 ## [0.1.7] — 2026-12-09
 
 ### Fixed
